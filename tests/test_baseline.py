@@ -1145,10 +1145,11 @@ def test_system_prompt_includes_functions_finish_and_no_delete():
     assert "birthdate" in prompt
     assert "given" in prompt
     assert "family" in prompt
-    assert "The final answer must start with FINISH" in prompt
-    assert "Only GET, POST, and PUT are available" in prompt
-    assert "DELETE is not supported" in prompt
-    assert prompt.index("functions in JSON format") < prompt.index("note is a list")
+    assert "Reply with exactly one action and no markdown" in prompt
+    assert "documentation only" in prompt
+    assert "After the chart is correct, answer with FINISH and a JSON array." in prompt
+    assert prompt.index("documentation only") < prompt.index("GET {api_base}/Patient")
+    assert prompt.index("GET {api_base}/Patient") < prompt.index("note is a list")
 
 
 def test_parse_model_action_encodes_unsafe_characters_once():
