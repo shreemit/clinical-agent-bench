@@ -18,6 +18,11 @@ from proxy.fault_proxy import FaultProxy
 from runners.baseline import (
     DEFAULT_LENGTH_RETRY_TOKENS,
     DEFAULT_MODEL,
+    GEMINI_API_URL,
+    GEMINI_BACKOFF_CAP_S,
+    GEMINI_DEFAULT_MODEL,
+    GEMINI_MAX_COMPLETION_TOKENS,
+    GEMINI_RATE_LIMIT_RETRIES,
     GROQ_API_URL,
     GROQ_DEFAULT_MODEL,
     GROQ_RATE_LIMIT_RETRIES,
@@ -153,6 +158,18 @@ def test_baseline_task_list_has_100_ids():
         found = [task_id for task_id in ids if task_id.startswith(f"task{family}_")]
         assert found == [f"task{family}_{index}" for index in range(1, 11)]
         assert all(task_id in tasks for task_id in found)
+
+
+def test_parse_model_action_strips_a_leading_thought():
+    action = parse_model_action(
+        "<thought>look up the patient</thought>\nGET http://fhir.test/fhir/Patient/1"
+    )
+    assert action.kind == "GET"
+    assert action.url == "http://fhir.test/fhir/Patient/1"
+    with pytest.raises(UnrecognizedAction, match=r"unrecognized action 'Ok'"):
+        parse_model_action("<thought>plan the reply</thought>Ok")
+    with pytest.raises(UnrecognizedAction, match=r"unrecognized action ''"):
+        parse_model_action("<thought>still thinking about a GET")
 
 
 def test_parse_model_action_strips_fences():
@@ -749,6 +766,294 @@ def test_cli_groq_uses_its_own_client_and_default_model(monkeypatch, tmp_path):
     assert captured["model"] == "openai/gpt-oss-120b"
     assert captured["provider"] == "groq"
     assert captured["client"].max_completion_tokens == 2048
+
+
+def _gemini_client(http, sleep=None, reasoning_effort="none", max_completion_tokens=GEMINI_MAX_COMPLETION_TOKENS):
+    return OpenAIChatClient(
+        api_key="gemini-key",
+        http=http,
+        provider="gemini",
+        reasoning_effort=reasoning_effort,
+        sleep=sleep,
+        max_completion_tokens=max_completion_tokens,
+    )
+
+
+def _gemini_retry_body(delay="37s", code=429, status="RESOURCE_EXHAUSTED", message="Resource exhausted"):
+    return [
+        {
+            "error": {
+                "code": code,
+                "message": message,
+                "status": status,
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": delay,
+                    }
+                ],
+            }
+        }
+    ]
+
+
+def test_gemini_request_omits_temperature_and_reasoning_none():
+    seen = {}
+
+    class FakeHttp:
+        def request(self, method, url, body=None, headers=None, timeout=None):
+            seen["method"] = method
+            seen["url"] = url
+            seen["body"] = body
+            seen["headers"] = headers
+            return HttpResult(200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}, 1)
+
+    text = _gemini_client(FakeHttp()).complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert text == "FINISH\n[]"
+    assert seen["method"] == "POST"
+    assert seen["url"] == GEMINI_API_URL
+    assert seen["body"]["model"] == "gemma-4-26b-a4b-it"
+    assert "temperature" not in seen["body"]
+    assert "reasoning_effort" not in seen["body"]
+    assert seen["body"]["max_completion_tokens"] == 8192
+    assert "max_tokens" not in seen["body"]
+    assert seen["headers"]["Authorization"] == "Bearer gemini-key"
+    assert seen["headers"]["User-Agent"] == f"clinical-agent-bench/{version('clinical-agent-bench-exec')}"
+
+
+def test_gemini_sends_reasoning_effort_only_when_it_is_not_none():
+    seen = {}
+
+    class FakeHttp:
+        def request(self, method, url, body=None, headers=None, timeout=None):
+            del method, url, headers, timeout
+            seen["body"] = body
+            return HttpResult(200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}, 1)
+
+    _gemini_client(FakeHttp(), reasoning_effort="low").complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert seen["body"]["reasoning_effort"] == "low"
+    assert "temperature" not in seen["body"]
+
+
+def test_gemini_strips_inline_thought_before_returning_content():
+    http = _ScriptedHttp(
+        [
+            (
+                200,
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": "<thought>plan the lookup</thought>GET http://fhir.test/fhir/Patient/1",
+                                "extra_content": {"google": {"thought": True}},
+                            },
+                        }
+                    ]
+                },
+                {},
+            )
+        ]
+    )
+    text = _gemini_client(http).complete([{"role": "user", "content": "hi"}], model=GEMINI_DEFAULT_MODEL)
+    assert text == "GET http://fhir.test/fhir/Patient/1"
+    assert "<thought>" not in text
+
+
+def test_gemini_retry_delay_from_a_list_body(caplog):
+    http = _ScriptedHttp(
+        [
+            (429, _gemini_retry_body("37s"), {}),
+            (200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}),
+        ]
+    )
+    sleeps = []
+    with caplog.at_level(logging.WARNING):
+        text = _gemini_client(http, sleep=sleeps.append).complete(
+            [{"role": "user", "content": "hi"}],
+            model=GEMINI_DEFAULT_MODEL,
+        )
+    assert text == "FINISH\n[]"
+    assert sleeps == [37.0]
+    assert "429" in caplog.text
+
+
+def test_gemini_retry_delay_from_an_object_body_and_caps_at_60():
+    object_body = _gemini_retry_body("37s")[0]
+    http = _ScriptedHttp(
+        [
+            (429, object_body, {}),
+            (429, _gemini_retry_body("90s"), {}),
+            (200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}),
+        ]
+    )
+    sleeps = []
+    text = _gemini_client(http, sleep=sleeps.append).complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert text == "FINISH\n[]"
+    assert sleeps == [37.0, GEMINI_BACKOFF_CAP_S]
+    assert GEMINI_BACKOFF_CAP_S == 60.0
+
+
+def test_gemini_prefers_retry_after_over_the_body_delay():
+    http = _ScriptedHttp(
+        [
+            (429, _gemini_retry_body("37s"), {"Retry-After": "12"}),
+            (200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}),
+        ]
+    )
+    sleeps = []
+    text = _gemini_client(http, sleep=sleeps.append).complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert text == "FINISH\n[]"
+    assert sleeps == [12.0]
+
+
+def test_gemini_503_unavailable_retries_with_backoff():
+    unavailable = [
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand. Please try again later.",
+                "status": "UNAVAILABLE",
+            }
+        }
+    ]
+    http = _ScriptedHttp(
+        [
+            (503, unavailable, {}),
+            (503, unavailable, {}),
+            (200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}),
+        ]
+    )
+    sleeps = []
+    text = _gemini_client(http, sleep=sleeps.append).complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert text == "FINISH\n[]"
+    assert sleeps == [1.0, 2.0]
+
+
+def test_gemini_stops_after_the_unavailable_retry_budget():
+    unavailable = [
+        {
+            "error": {
+                "code": 503,
+                "message": "This model is currently experiencing high demand.",
+                "status": "UNAVAILABLE",
+            }
+        }
+    ]
+    http = _ScriptedHttp([(503, unavailable, {})] * (GEMINI_RATE_LIMIT_RETRIES + 1))
+    sleeps = []
+    with pytest.raises(RuntimeError, match="503"):
+        _gemini_client(http, sleep=sleeps.append).complete(
+            [{"role": "user", "content": "hi"}],
+            model=GEMINI_DEFAULT_MODEL,
+        )
+    assert len(http.calls) == GEMINI_RATE_LIMIT_RETRIES + 1
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0]
+
+
+def test_gemini_daily_quota_fails_without_retry():
+    bodies = [
+        {
+            "error": {
+                "code": "quota_exceeded",
+                "message": "Quota exceeded for generate_content_free_tier_requests per day.",
+                "status": "RESOURCE_EXHAUSTED",
+            }
+        },
+        [
+            {
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for GenerateContentRequestsPerDay.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            }
+        ],
+    ]
+    for body in bodies:
+        http = _ScriptedHttp(
+            [
+                (429, body, {"Retry-After": "30"}),
+                (200, {"choices": [{"message": {"content": "FINISH\n[]"}}]}, {}),
+            ]
+        )
+        sleeps = []
+        with pytest.raises(RuntimeError, match=r"^daily quota exceeded:") as caught:
+            _gemini_client(http, sleep=sleeps.append).complete(
+                [{"role": "user", "content": "hi"}],
+                model=GEMINI_DEFAULT_MODEL,
+            )
+        assert sleeps == []
+        assert len(http.calls) == 1
+        assert "FINISH" not in str(caught.value)
+
+
+def test_gemini_length_retry_still_raises_the_cap():
+    http = _ScriptedHttp(
+        [
+            (200, _gpt_oss_body("GET http://fhir.test/PARTIAL", "length", "thinking", 100), {}),
+            (200, {"choices": [{"finish_reason": "stop", "message": {"content": "FINISH\n[]"}}]}, {}),
+        ]
+    )
+    text = _gemini_client(http, max_completion_tokens=4096).complete(
+        [{"role": "user", "content": "hi"}],
+        model=GEMINI_DEFAULT_MODEL,
+    )
+    assert text == "FINISH\n[]"
+    assert http.calls[0]["body"]["max_completion_tokens"] == 4096
+    assert http.calls[1]["body"]["max_completion_tokens"] == 8192
+    assert "temperature" not in http.calls[0]["body"]
+
+
+def test_cli_gemini_uses_the_default_model_and_cap(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    captured = {}
+
+    def fake_run(tasks, **kwargs):
+        del tasks
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr("runners.baseline.run_baseline", fake_run)
+    from runners.baseline import main
+
+    code = main(
+        [
+            "--provider",
+            "gemini",
+            "--k",
+            "1",
+            "--output",
+            str(tmp_path / "out"),
+            "--tasks",
+            str(repo_root() / "tasks" / "smoke_ids.txt"),
+        ]
+    )
+    assert code == 0
+    assert captured["provider"] == "gemini"
+    assert captured["model"] == GEMINI_DEFAULT_MODEL
+    assert captured["client"].api_key == "gemini-test"
+    assert captured["client"].api_url == GEMINI_API_URL
+    assert captured["client"].max_completion_tokens == GEMINI_MAX_COMPLETION_TOKENS
+    assert captured["client"].send_temperature is False
+    assert captured["client"].send_reasoning_effort is False
 
 
 def test_results_record_provider_next_to_fault_fields(tmp_path):

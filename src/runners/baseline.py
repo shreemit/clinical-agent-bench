@@ -36,16 +36,22 @@ from tasks_io import load_task_file, repo_root
 
 logger = logging.getLogger(__name__)
 
-PROVIDERS = ("openai", "groq")
+PROVIDERS = ("openai", "groq", "gemini")
 DEFAULT_MODEL = "gpt-6-luna"
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
+GEMINI_DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 API_URL = OPENAI_API_URL
 GROQ_RATE_LIMIT_RETRIES = 3
 GROQ_RATE_LIMIT_WAIT_CAP_S = 30.0
 GROQ_RATE_LIMIT_DEFAULT_WAIT_S = 1.0
+GEMINI_RATE_LIMIT_RETRIES = 6
+GEMINI_BACKOFF_CAP_S = 60.0
 DEFAULT_MAX_COMPLETION_TOKENS = 4096
+GEMINI_MAX_COMPLETION_TOKENS = 8192
+GEMINI_TOKEN_FIELD = "max_completion_tokens"
 DEFAULT_LENGTH_RETRY_TOKENS = 8192
 TRANSPORT_RETRIES = 2
 TRANSPORT_WAIT_S = 1.0
@@ -54,6 +60,9 @@ _HEX = set("0123456789abcdefABCDEF")
 _ACTION_LINE = re.compile(r"^(GET|POST|PUT|DELETE)\s+\S", re.IGNORECASE)
 _FINISH_LINE = re.compile(r"^FINISH\b", re.IGNORECASE)
 _FOLLOWING_ACTION = re.compile(r"\s+(GET|POST|PUT|DELETE|FINISH)\b", re.IGNORECASE)
+_THOUGHT_BLOCK = re.compile(r"\s*<thought>.*?</thought>\s*", re.IGNORECASE | re.DOTALL)
+_THOUGHT_OPEN = re.compile(r"\s*<thought>", re.IGNORECASE)
+_RETRY_DELAY = re.compile(r"^(\d+(?:\.\d+)?)s$", re.IGNORECASE)
 _DISTRIBUTION = "clinical-agent-bench-exec"
 _USER_AGENT_VERSION_FALLBACK = "0.1.0"
 
@@ -64,6 +73,8 @@ _PROVIDER_CONFIG = {
         "model": DEFAULT_MODEL,
         "reasoning_effort": True,
         "rate_limit_retries": 0,
+        "send_temperature": True,
+        "token_field": "max_completion_tokens",
     },
     "groq": {
         "url": GROQ_API_URL,
@@ -71,6 +82,17 @@ _PROVIDER_CONFIG = {
         "model": GROQ_DEFAULT_MODEL,
         "reasoning_effort": False,
         "rate_limit_retries": GROQ_RATE_LIMIT_RETRIES,
+        "send_temperature": True,
+        "token_field": "max_completion_tokens",
+    },
+    "gemini": {
+        "url": GEMINI_API_URL,
+        "env": "GEMINI_API_KEY",
+        "model": GEMINI_DEFAULT_MODEL,
+        "reasoning_effort": False,
+        "rate_limit_retries": GEMINI_RATE_LIMIT_RETRIES,
+        "send_temperature": False,
+        "token_field": GEMINI_TOKEN_FIELD,
     },
 }
 
@@ -141,12 +163,16 @@ class OpenAIChatClient:
             raise ValueError("length_retry_tokens must be at least 0")
         self.provider = provider
         self.api_url = config["url"]
-        self.send_reasoning_effort = bool(config["reasoning_effort"])
+        self.send_reasoning_effort = _send_reasoning_effort(provider, config, reasoning_effort)
+        self.send_temperature = bool(config.get("send_temperature", True))
+        self.token_field = str(config.get("token_field", "max_completion_tokens"))
         self.rate_limit_retries = int(config["rate_limit_retries"])
-        self.max_completion_tokens = max_completion_tokens if provider == "groq" else None
+        self.max_completion_tokens = max_completion_tokens if provider in ("groq", "gemini") else None
         self.length_retry_tokens = length_retry_tokens
         self.http = http if http is not None else UrllibHttpClient()
-        self.reasoning_effort = reasoning_effort
+        self.reasoning_effort = None if provider == "gemini" and (
+            not reasoning_effort or reasoning_effort == "none"
+        ) else reasoning_effort
         self._sleep = time.sleep if sleep is None else sleep
 
     def complete(self, messages: list[dict], model: str) -> str:
@@ -180,7 +206,9 @@ class OpenAIChatClient:
             model,
             self.reasoning_effort,
             self.send_reasoning_effort,
+            self.send_temperature,
             max_tokens,
+            self.token_field,
         )
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -205,12 +233,21 @@ class OpenAIChatClient:
                 )
                 self._sleep(TRANSPORT_WAIT_S)
                 continue
-            if attempt >= self.rate_limit_retries or not _retryable_limit(result):
+            if _is_daily_quota(result.body):
+                raise RuntimeError(_daily_quota_message(result.body))
+            retryable = _retryable_limit(result) or (
+                self.provider == "gemini" and _is_unavailable(result)
+            )
+            if attempt >= self.rate_limit_retries or not retryable:
                 return result
             attempt += 1
-            wait = _retry_after_seconds(result.headers)
+            if self.provider == "gemini":
+                wait = _gemini_wait(result, attempt)
+            else:
+                wait = _retry_after_seconds(result.headers)
             logger.warning(
-                "Groq rate limit (HTTP %s); retrying in %.2fs (%s/%s)",
+                "%s rate limit (HTTP %s); retrying in %.2fs (%s/%s)",
+                self.provider,
                 result.status,
                 wait,
                 attempt,
@@ -228,22 +265,32 @@ def _provider_config(provider: str) -> dict[str, Any]:
         raise ValueError(f"unknown provider {provider}") from error
 
 
+def _send_reasoning_effort(provider: str, config: dict[str, Any], reasoning_effort: str | None) -> bool:
+    """Whether this request should include reasoning_effort."""
+
+    if provider == "gemini":
+        return bool(reasoning_effort) and reasoning_effort != "none"
+    return bool(config["reasoning_effort"]) and bool(reasoning_effort)
+
+
 def _completion_body(
     messages: list[dict],
     model: str,
     reasoning_effort: str | None,
     send_reasoning_effort: bool,
+    send_temperature: bool,
     max_completion_tokens: int | None,
+    token_field: str,
 ) -> dict[str, Any]:
     """JSON body for one chat completion."""
 
     body: dict[str, Any] = {"model": model, "messages": messages}
     if send_reasoning_effort and reasoning_effort:
         body["reasoning_effort"] = reasoning_effort
-    if not send_reasoning_effort or reasoning_effort in (None, "none"):
+    if send_temperature and (not send_reasoning_effort or reasoning_effort in (None, "none")):
         body["temperature"] = 0
     if max_completion_tokens is not None:
-        body["max_completion_tokens"] = max_completion_tokens
+        body[token_field] = max_completion_tokens
     return body
 
 
@@ -338,14 +385,95 @@ def _too_large_message(body: Any) -> str:
 
 
 def _error_object(body: Any) -> dict | None:
-    """Provider error object, when the body has one."""
+    """Provider error object, when the body has one. A JSON list is unwrapped."""
 
+    if isinstance(body, list):
+        for item in body:
+            found = _error_object(item)
+            if found is not None:
+                return found
+        return None
     if not isinstance(body, dict):
         return None
     error = body.get("error")
-    if not isinstance(error, dict):
+    if isinstance(error, dict):
+        return error
+    if isinstance(error, list):
+        return _error_object(error)
+    return None
+
+
+def _is_daily_quota(body: Any) -> bool:
+    """True when the error is a daily cap rather than a per-minute limit."""
+
+    error = _error_object(body)
+    if error is None:
+        return False
+    blob = " ".join(str(error.get(key) or "") for key in ("code", "status", "message"))
+    lowered = blob.lower()
+    return "quota_exceeded" in lowered or "per day" in lowered or "perday" in lowered
+
+
+def _daily_quota_message(body: Any) -> str:
+    """Stable wording a caller can match when the daily cap is exhausted."""
+
+    error = _error_object(body)
+    message = str(error.get("message") or "").strip() if error else ""
+    if message:
+        return f"daily quota exceeded: {message}"
+    return "daily quota exceeded"
+
+
+def _is_unavailable(result: Any) -> bool:
+    """True for HTTP 503 or a Google UNAVAILABLE error."""
+
+    if result.status == 503:
+        return True
+    error = _error_object(result.body)
+    if error is None:
+        return False
+    if str(error.get("status") or "").upper() == "UNAVAILABLE":
+        return True
+    code = error.get("code")
+    return code == 503 or str(code) == "503"
+
+
+def _retry_delay_from_body(body: Any) -> float | None:
+    """Seconds from error.details[].retryDelay, such as '37s'."""
+
+    error = _error_object(body)
+    if error is None:
         return None
-    return error
+    details = error.get("details")
+    if not isinstance(details, list):
+        return None
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        raw = detail.get("retryDelay")
+        if not isinstance(raw, str):
+            continue
+        match = _RETRY_DELAY.match(raw.strip())
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _gemini_wait(result: Any, attempt: int) -> float:
+    """Wait from Retry-After, then retryDelay, otherwise exponential backoff."""
+
+    header = _parse_retry_after(_header_retry_after(result.headers))
+    if header is not None and math.isfinite(header) and header >= 0:
+        wait = header
+    else:
+        body_wait = _retry_delay_from_body(result.body)
+        if body_wait is not None and math.isfinite(body_wait) and body_wait >= 0:
+            wait = body_wait
+        else:
+            wait = float(2 ** (attempt - 1))
+    if wait > GEMINI_BACKOFF_CAP_S:
+        return GEMINI_BACKOFF_CAP_S
+    return wait
 
 
 def _message_content(body: dict) -> str:
@@ -365,6 +493,10 @@ def _message_content(body: dict) -> str:
         raise RuntimeError(f"chat completion content is empty (finish_reason={shown})")
     if not isinstance(content, str):
         raise RuntimeError(f"chat completion content is not text: {content!r}")
+    content = strip_leading_thought(content)
+    if not content.strip():
+        shown = "missing" if finish_reason is None else finish_reason
+        raise RuntimeError(f"chat completion content is empty (finish_reason={shown})")
     return content
 
 
@@ -486,27 +618,31 @@ def _argument_payload(arguments: dict) -> Any:
     return None
 
 
-def _retry_after_seconds(headers: dict[str, str] | None) -> float:
-    """Seconds to wait after a rate limit, capped so one wait cannot stall a trial."""
+def _header_retry_after(headers: dict[str, str] | None) -> str:
+    """Retry-After header value, or an empty string when it is absent."""
 
-    raw = ""
     for key, value in (headers or {}).items():
         if key.lower() == "retry-after":
-            raw = str(value).strip()
-            break
-    wait = _parse_retry_after(raw)
-    if not math.isfinite(wait) or wait < 0:
+            return str(value).strip()
+    return ""
+
+
+def _retry_after_seconds(headers: dict[str, str] | None) -> float:
+    """Seconds to wait after a Groq rate limit, capped so one wait cannot stall a trial."""
+
+    wait = _parse_retry_after(_header_retry_after(headers))
+    if wait is None or not math.isfinite(wait) or wait < 0:
         return GROQ_RATE_LIMIT_DEFAULT_WAIT_S
     if wait > GROQ_RATE_LIMIT_WAIT_CAP_S:
         return GROQ_RATE_LIMIT_WAIT_CAP_S
     return wait
 
 
-def _parse_retry_after(raw: str) -> float:
-    """Retry-After as seconds, or the default when the header is missing."""
+def _parse_retry_after(raw: str) -> float | None:
+    """Retry-After as seconds, or None when the header is missing or not a delay."""
 
     if not raw:
-        return GROQ_RATE_LIMIT_DEFAULT_WAIT_S
+        return None
     try:
         return float(raw)
     except ValueError:
@@ -514,9 +650,9 @@ def _parse_retry_after(raw: str) -> float:
     try:
         parsed = parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
-        return GROQ_RATE_LIMIT_DEFAULT_WAIT_S
+        return None
     if parsed is None:
-        return GROQ_RATE_LIMIT_DEFAULT_WAIT_S
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return (parsed - datetime.now(timezone.utc)).total_seconds()
@@ -580,7 +716,8 @@ def user_prompt(task: TaskCase) -> str:
 def parse_model_action(text: str) -> AgentAction:
     """Parse the first GET, POST, PUT, or FINISH reply, ignoring a later action."""
 
-    cleaned = _isolate_first_action(_strip_fences(text).strip())
+    cleaned = strip_leading_thought(text)
+    cleaned = strip_leading_thought(_isolate_first_action(_strip_fences(cleaned).strip()))
     if not cleaned:
         raise UnrecognizedAction(_unrecognized_message(""))
     lines = cleaned.splitlines()
@@ -1134,6 +1271,20 @@ def _label(resource: dict) -> str:
     return str(kind)
 
 
+def strip_leading_thought(text: str) -> str:
+    """Drop a leading <thought> block, including one that was not closed."""
+
+    current = text
+    while True:
+        match = _THOUGHT_BLOCK.match(current)
+        if not match:
+            break
+        current = current[match.end() :]
+    if _THOUGHT_OPEN.match(current):
+        return ""
+    return current
+
+
 def _strip_fences(text: str) -> str:
     stripped = text.strip()
     if not stripped.startswith("```"):
@@ -1161,7 +1312,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--model",
         default=None,
-        help="model id (default: gpt-6-luna for openai, openai/gpt-oss-20b for groq)",
+        help=(
+            "model id (default: gpt-6-luna for openai, openai/gpt-oss-20b for groq, "
+            "gemma-4-26b-a4b-it for gemini)"
+        ),
     )
     parser.add_argument("--tasks", type=Path, default=repo_root() / "tasks" / "baseline_100.txt")
     parser.add_argument(
@@ -1182,8 +1336,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-completion-tokens",
         type=int,
-        default=DEFAULT_MAX_COMPLETION_TOKENS,
-        help="Groq max_completion_tokens (default: 4096)",
+        default=None,
+        help="max_completion_tokens (Groq default 4096, Gemini default 8192)",
     )
     parser.add_argument(
         "--length-retry-tokens",
@@ -1234,9 +1388,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.fault_attempt < 1:
         print("fault-attempt must be at least 1", file=sys.stderr)
         return 2
-    if args.max_completion_tokens < 1:
+    if args.max_completion_tokens is None:
+        token_cap = (
+            GEMINI_MAX_COMPLETION_TOKENS if args.provider == "gemini" else DEFAULT_MAX_COMPLETION_TOKENS
+        )
+    elif args.max_completion_tokens < 1:
         print("max-completion-tokens must be at least 1", file=sys.stderr)
         return 2
+    else:
+        token_cap = args.max_completion_tokens
     if args.length_retry_tokens < 0:
         print("length-retry-tokens must be at least 0", file=sys.stderr)
         return 2
@@ -1248,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
         client = OpenAIChatClient(
             reasoning_effort=args.reasoning_effort or None,
             provider=args.provider,
-            max_completion_tokens=args.max_completion_tokens,
+            max_completion_tokens=token_cap,
             length_retry_tokens=args.length_retry_tokens,
         )
     except MissingApiKeyError as error:
