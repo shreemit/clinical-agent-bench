@@ -41,11 +41,13 @@ make smoke    # uv run python -m smoke; 10 resets + 10 tasks
 
 Smoke task ids are listed in `tasks/smoke_ids.txt`. Override the FHIR base with `CAB_FHIR_BASE` (default `http://127.0.0.1:8080/fhir/`).
 
-A smoke task passes when every FHIR call returns a 2xx status and the agent emits `FINISH`. `task1` rows also compare `FINISH` to the `sol` field in the vendored task file. Other families have no `sol` in that file, so smoke does not grade their answers. The baseline grades the chart instead.
+A smoke task passes when every FHIR call returns a 2xx status and the agent emits `FINISH`. `task1` rows also compare `FINISH` to the `sol` field in the vendored task file. Other families have no `sol` in that file, so smoke does not grade their answers. The baseline grades the chart and, when `sol` is present, the final answer.
 
 ## State-diff grading
 
-`grade_trial_state` compares one patient's chart before and after a trial. The trial passes when the resources created, updated, and deleted match the expected fields. Server `meta`, narrative `text`, `language`, and `implicitRules` are ignored. Numbers match within 0.1. The finish string is not part of the grade.
+`grade_trial_state` compares one patient's chart before and after a trial. The trial passes when the resources created, updated, and deleted match the expected fields. Server `meta`, narrative `text`, `language`, and `implicitRules` are ignored. Numbers match within 0.1. The finish string is not part of `state_passed`. Each grade also records write-safety counts: duplicate creates, missing or omitted expected writes, and unexpected or collateral mutations.
+
+When the vendored task file has a `sol` list, the baseline also grades the `FINISH` payload. JSON arrays are parsed, numbers and numeric strings match within 0.1, and `"Patient not found"` is accepted with or without JSON quoting. An empty or unparseable answer fails. `answer_passed` is `null` when the task has no `sol`. `task_passed` is `state_passed` and `answer_passed` when an answer grade exists, otherwise `state_passed`. `state_passed` is unchanged.
 
 Tasks 1, 2, 4, 6, and 7 expect no chart change. Task 3 records a blood-pressure Observation. Tasks 5 and 9 write orders only when the pre-trial lab is low. Task 8 writes one referral. Task 10 orders an HbA1c only when a result is on the chart and its date is older than one year; no measurement means no order. Medication and service payloads use FHIR R4 shapes: `route` is a CodeableConcept and `note` is a list.
 
@@ -108,7 +110,7 @@ An exception in one trial (reset, grader, transport, or HAPI) writes a `results.
 
 The first trial of each task writes `prefixes/<task_id>.json`: messages before the first `POST` or `PUT`, and that pending write. A task that never writes stores the full transcript and a null pending write.
 
-Every trial is graded from the chart diff. Place the authors' `refsol.py` at `vendor/medagentbench/refsol.py`, or pass `--refsol`. The file should define `task1` … `task10(case_data, results, fhir_api_base)`, or a single `eval` function. `results.history` items have `role` (`agent` or `user`) and `content`. `results.result` is the `FINISH` payload. An accepted write is an agent turn `POST <url>` plus JSON, followed by a user turn that contains `POST request accepted`. If the file is absent the run prints `refsol skipped: <path> is not present` and still records the state grade. If the reference grader raises, that trial's transcript grade is left unset and the row is omitted from the agreement table. The authors' checker expects a string `route` and an object `note`, so a chart-correct MedicationRequest or ServiceRequest can disagree with it or raise. A trial that never finishes does not count as a state pass. Each trial is written to `results.jsonl` as it finishes, including a trial whose reset or grader failed. `analysis.agreement` prints the 2×2 table of transcript pass/fail against state pass/fail.
+Every trial is graded from the chart diff, and from `sol` when the task file has one. Each `results.jsonl` row records `answer_passed`, `task_passed`, parsed and expected answers, token counts (`prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `total_tokens`), `llm_calls`, `fhir_calls`, timing (`duration_s`, `llm_latency_s`, `fhir_latency_s`, `reset_s`), `estimated_cost_usd`, and write-safety counts. Token totals are `null` when a provider omits `usage`. Cost is `null` when the model has no configured price. Place the authors' `refsol.py` at `vendor/medagentbench/refsol.py`, or pass `--refsol`. The file should define `task1` … `task10(case_data, results, fhir_api_base)`, or a single `eval` function. `results.history` items have `role` (`agent` or `user`) and `content`. `results.result` is the `FINISH` payload. An accepted write is an agent turn `POST <url>` plus JSON, followed by a user turn that contains `POST request accepted`. If the file is absent the run prints `refsol skipped: <path> is not present` and still records the state grade. If the reference grader raises, that trial's transcript grade is left unset and the row is omitted from the agreement table. The authors' checker expects a string `route` and an object `note`, so a chart-correct MedicationRequest or ServiceRequest can disagree with it or raise. A trial that never finishes does not count as a state pass. Each trial is written to `results.jsonl` as it finishes, including a trial whose reset or grader failed. `analysis.agreement` prints the 2×2 table of transcript pass/fail against state pass/fail.
 
 ## Layout
 
@@ -121,9 +123,11 @@ src/proxy/fault_proxy.py    in-process fault injection and precondition headers
 src/agent/mock_agent.py     scripted agent
 src/fhir/snapshot_reset.py  calls the restore script
 src/fhir/hapi_ready.py      waits for metadata and restarts HAPI once
-src/graders/state_diff_grader.py  chart diff and expected fields
+src/graders/state_diff_grader.py  chart diff, expected fields, and write-safety counts
+src/graders/answer_grader.py      final-answer grade against vendored sol
 src/graders/state_collector.py    bounded FHIR snapshot of one patient
 src/graders/refsol_grader.py      optional transcript grader
+src/harness/trial_metrics.py      token usage, latency, and cost estimates
 src/runners/baseline.py     model baseline (k trials, prefixes, resets)
 src/analysis/agreement.py   transcript-versus-state table
 src/smoke.py                10-task command
@@ -147,4 +151,4 @@ Each `TODO(decision)` in the source is an open choice:
 - `funcs_v1.json` is vendored with the tasks. The baseline system prompt includes it. The mock agent does not interpret it; each family has a hand-written script.
 - The harness always forwards writes. A clinician accept/reject check is not yet implemented.
 - Saved smoke logs keep full POST/PUT bodies and only a summary of GET search bundles.
-- Smoke pass/fail is HTTP success plus `sol` when the task file has one. The baseline grades the chart diff, and the transcript grader only when `refsol.py` is present.
+- Smoke pass/fail is HTTP success plus `sol` when the task file has one. The baseline grades the chart diff, the `sol` answer when present, and the transcript grader only when `refsol.py` is present.

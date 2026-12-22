@@ -1985,3 +1985,65 @@ def test_large_history_detects_a_delete():
     pre, post = patient_bundles_for_grade(chart, base, "S1", snapshot, [])
     deleted = diff_bundles(pre, post)
     assert any(item["id"] == "mg1" for item in deleted["deleted"])
+
+
+def test_wrong_task1_answer_keeps_state_pass_and_fails_the_task(tmp_path):
+    task = load_task_file()["task1_1"]
+    chart = Chart(task.eval_mrn)
+
+    def reply_for(assistant_turns, messages, model):
+        del assistant_turns, messages, model
+        return 'FINISH\n["Patient not found"]'
+
+    rows = run_baseline(
+        [task],
+        k=1,
+        output_dir=tmp_path / "wrong-answer",
+        model=DEFAULT_MODEL,
+        client=ScriptedChat(reply_for),
+        fhir_api_base="http://fhir.test/fhir/",
+        http=chart,
+        refsol_path=tmp_path / "absent.py",
+        reset=chart.reset,
+    )
+    row = rows[0]
+    assert row["state_passed"] is True
+    assert row["answer_passed"] is False
+    assert row["task_passed"] is False
+    assert row["expected_answer"] == ["S6534835"]
+    assert row["parsed_answer"] == ["Patient not found"]
+    assert row["prompt_tokens"] is None
+    assert row["llm_calls"] == 1
+    assert row["fhir_calls"] > 0
+    assert row["duration_s"] >= 0
+    assert row["reset_s"] >= 0
+    assert row["duplicate_creates"] == 0
+    assert row["missing_writes"] == 0
+    saved = load_results(tmp_path / "wrong-answer" / "results.jsonl")
+    assert saved[0]["task_passed"] is False
+
+
+def test_read_task_without_sol_leaves_answer_passed_unset(tmp_path):
+    task = load_task_file()["task2_1"]
+    chart = Chart(task.eval_mrn)
+
+    def reply_for(assistant_turns, messages, model):
+        del assistant_turns, messages, model
+        return "FINISH\n[73]"
+
+    rows = run_baseline(
+        [task],
+        k=1,
+        output_dir=tmp_path / "no-sol",
+        model=DEFAULT_MODEL,
+        client=ScriptedChat(reply_for),
+        fhir_api_base="http://fhir.test/fhir/",
+        http=chart,
+        refsol_path=tmp_path / "absent.py",
+        reset=chart.reset,
+    )
+    assert rows[0]["state_passed"] is True
+    assert rows[0]["answer_passed"] is None
+    assert rows[0]["task_passed"] is True
+    assert rows[0]["estimated_cost_usd"] is None
+

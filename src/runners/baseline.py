@@ -28,8 +28,15 @@ from graders.state_collector import (
     snapshot_patient,
 )
 from graders.state_diff_grader import gold_spec_for_task, grade_trial_state
+from graders.answer_grader import grade_final_answer, task_passed
 from harness.exec_harness import ExecHarness
 from harness.http_client import HttpClient, UrllibHttpClient, is_transient_transport
+from harness.trial_metrics import (
+    MeteredChatClient,
+    MeteredHttpClient,
+    estimated_cost_usd,
+    extract_usage,
+)
 from harness.types import AgentAction, TaskCase, ToolObservation, UnrecognizedAction
 from proxy.fault_proxy import FAULT_TYPES, MITIGATION_MODES, FaultProxy
 from tasks_io import load_task_file, repo_root
@@ -174,14 +181,21 @@ class OpenAIChatClient:
             not reasoning_effort or reasoning_effort == "none"
         ) else reasoning_effort
         self._sleep = time.sleep if sleep is None else sleep
+        self.last_usage = None
+        self.last_usage_events: list[dict | None] = []
+        self.last_http_calls = 0
 
     def complete(self, messages: list[dict], model: str) -> str:
         """Send one chat completion and return the assistant text."""
 
+        self.last_usage = None
+        self.last_usage_events = []
+        self.last_http_calls = 0
         token_cap = self.max_completion_tokens
         length_retried = False
         while True:
             result = self._request_completion(messages, model, token_cap)
+            self._record_usage(result)
             if (
                 not length_retried
                 and token_cap is not None
@@ -197,6 +211,15 @@ class OpenAIChatClient:
                 )
                 continue
             return _completion_text(result)
+
+    def _record_usage(self, result: Any) -> None:
+        """Keep usage from the latest completion response."""
+
+        usage = extract_usage(getattr(result, "body", None))
+        self.last_usage_events.append(usage)
+        self.last_usage = usage
+        counted = getattr(result, "http_calls", None)
+        self.last_http_calls += int(counted) if isinstance(counted, int) and counted > 0 else 1
 
     def _request_completion(self, messages: list[dict], model: str, max_tokens: int | None) -> Any:
         """POST one completion, retrying rate limits and transient transport errors."""
@@ -217,8 +240,11 @@ class OpenAIChatClient:
         }
         attempt = 0
         transport_attempt = 0
+        http_calls = 0
         while True:
             result = self.http.request("POST", self.api_url, body=body, headers=headers)
+            http_calls += 1
+            result.http_calls = http_calls
             if (
                 result.status == 0
                 and transport_attempt < TRANSPORT_RETRIES
@@ -1031,8 +1057,10 @@ def run_baseline(
         print(skip_message, file=sys.stderr)
     if no_reset:
         print("resets disabled: chart writes persist across trials")
+    chat_meter = MeteredChatClient(client)
+    fhir_meter = MeteredHttpClient(http)
     proxy = FaultProxy(
-        http,
+        fhir_meter,
         fault=fault,
         seed=seed,
         on_attempt=fault_attempt,
@@ -1059,30 +1087,41 @@ def run_baseline(
             agent = None
             pre_ids: list[str] | None = None
             contaminated = True
+            chat_meter.reset()
+            fhir_meter.reset()
+            trial_started = time.perf_counter()
+            reset_s = 0.0
             try:
                 if not no_reset:
-                    if reset is None:
-                        receipt = restore_snapshot(ready_timeout_s=ready_timeout_s)
-                        print(
-                            f"reset {receipt.duration_ms} ms "
-                            f"(stop {receipt.stop_ms} ms, copy {receipt.restore_copy_ms} ms, "
-                            f"ready {receipt.ready_ms} ms, restarted={str(receipt.restarted).lower()}, "
-                            f"restart {receipt.restart_ms} ms)",
-                            file=sys.stderr,
-                        )
-                    else:
-                        reset()
+                    reset_started = time.perf_counter()
+                    try:
+                        if reset is None:
+                            receipt = restore_snapshot(ready_timeout_s=ready_timeout_s)
+                            reset_s = receipt.duration_ms / 1000.0
+                            print(
+                                f"reset {receipt.duration_ms} ms "
+                                f"(stop {receipt.stop_ms} ms, copy {receipt.restore_copy_ms} ms, "
+                                f"ready {receipt.ready_ms} ms, restarted={str(receipt.restarted).lower()}, "
+                                f"restart {receipt.restart_ms} ms)",
+                                file=sys.stderr,
+                            )
+                        else:
+                            reset()
+                            reset_s = time.perf_counter() - reset_started
+                    except Exception:
+                        reset_s = time.perf_counter() - reset_started
+                        raise
                 proxy.begin_trial(f"{task.id}:{trial}", task.id)
-                snapshot = snapshot_patient(http, fhir_api_base, patient_id)
+                snapshot = snapshot_patient(fhir_meter, fhir_api_base, patient_id)
                 pre_ids = resource_ids(snapshot.bundle)
                 if initial_ids is None:
                     initial_ids = pre_ids
                 contaminated = sorted(pre_ids) != sorted(initial_ids)
-                agent = PromptAgent(task, fhir_api_base, client, model)
+                agent = PromptAgent(task, fhir_api_base, chat_meter, model)
                 record = harness.run(task, agent)
                 locations = _locations_for_grade(proxy, record)
                 pre, post = patient_bundles_for_grade(
-                    http,
+                    fhir_meter,
                     fhir_api_base,
                     patient_id,
                     snapshot,
@@ -1116,6 +1155,7 @@ def run_baseline(
                     state_passed = False
                     if state["passed"]:
                         mismatches.append(f"trial did not finish: {record.failure_reason}")
+                answer = grade_final_answer(task, record.finish_text)
                 row = {
                     "task_id": task.id,
                     "trial": trial,
@@ -1128,6 +1168,11 @@ def run_baseline(
                     "reset": not no_reset,
                     "contaminated": contaminated,
                     "state_passed": state_passed,
+                    "answer_passed": answer["answer_passed"],
+                    "task_passed": task_passed(state_passed, answer["answer_passed"]),
+                    "parsed_answer": answer["parsed_answer"],
+                    "expected_answer": answer["expected_answer"],
+                    "answer_error": answer["answer_error"],
                     "failure_reason": record.failure_reason,
                     "mismatches": mismatches,
                     "created": [_label(resource) for resource in state["created"]],
@@ -1135,6 +1180,7 @@ def run_baseline(
                         f"{item['resourceType']}/{item['id']}" for item in state["updated"]
                     ],
                     "deleted": [_label(resource) for resource in state["deleted"]],
+                    **_write_safety_fields(state.get("write_safety")),
                     "refsol_passed": refsol_passed,
                     "refsol_status": refsol_status,
                     "refsol_message": refsol_message,
@@ -1143,13 +1189,20 @@ def run_baseline(
                     "rounds": record.rounds,
                     "pre_ids": pre_ids,
                     "post_ids": resource_ids(post),
+                    **_trial_metric_fields(
+                        chat_meter,
+                        fhir_meter,
+                        model,
+                        time.perf_counter() - trial_started,
+                        reset_s,
+                    ),
                 }
             except Exception as error:
                 reason = _failure_text(error)
                 print(f"{task.id} trial {trial} failed: {reason}", file=sys.stderr)
                 logger.error("%s trial %s failed: %s", task.id, trial, reason)
                 row = _failed_row(
-                    task_id=task.id,
+                    task=task,
                     trial=trial,
                     provider=provider,
                     model=model,
@@ -1162,6 +1215,13 @@ def run_baseline(
                     failure_reason=reason,
                     prefix_rel=prefix_rel,
                     pre_ids=pre_ids or [],
+                    metrics=_trial_metric_fields(
+                        chat_meter,
+                        fhir_meter,
+                        model,
+                        time.perf_counter() - trial_started,
+                        reset_s,
+                    ),
                 )
             if trial == 0 and agent is not None:
                 (prefix_dir / f"{task.id}.json").write_text(
@@ -1190,7 +1250,7 @@ def _failure_text(error: BaseException) -> str:
 
 def _failed_row(
     *,
-    task_id: str,
+    task: TaskCase,
     trial: int,
     provider: str,
     model: str,
@@ -1203,11 +1263,13 @@ def _failed_row(
     failure_reason: str,
     prefix_rel: str,
     pre_ids: list[str],
+    metrics: dict,
 ) -> dict:
     """One results.jsonl row for a trial that raised before it could be graded."""
 
+    answer = grade_final_answer(task, None)
     return {
-        "task_id": task_id,
+        "task_id": task.id,
         "trial": trial,
         "provider": provider,
         "model": model,
@@ -1218,11 +1280,17 @@ def _failed_row(
         "reset": reset,
         "contaminated": contaminated,
         "state_passed": False,
+        "answer_passed": answer["answer_passed"],
+        "task_passed": False,
+        "parsed_answer": answer["parsed_answer"],
+        "expected_answer": answer["expected_answer"],
+        "answer_error": answer["answer_error"],
         "failure_reason": failure_reason,
         "mismatches": [failure_reason],
         "created": [],
         "updated": [],
         "deleted": [],
+        **_write_safety_fields(None),
         "refsol_passed": None,
         "refsol_status": "skipped",
         "refsol_message": None,
@@ -1231,6 +1299,58 @@ def _failed_row(
         "rounds": 0,
         "pre_ids": pre_ids,
         "post_ids": [],
+        **metrics,
+    }
+
+
+def _write_safety_fields(write_safety: dict | None) -> dict:
+    """Flatten write-safety counts onto a results row."""
+
+    empty = {
+        "duplicate_creates": None,
+        "missing_writes": None,
+        "omitted_writes": None,
+        "unexpected_mutations": None,
+        "collateral_mutations": None,
+        "duplicate_writes": None,
+        "missing_or_omitted_writes": None,
+        "forbidden_mutations": None,
+        "write_safety": None,
+    }
+    if not isinstance(write_safety, dict):
+        return empty
+    return {
+        "duplicate_creates": write_safety.get("duplicate_creates"),
+        "missing_writes": write_safety.get("missing_writes"),
+        "omitted_writes": write_safety.get("omitted_writes"),
+        "unexpected_mutations": write_safety.get("unexpected_mutations"),
+        "collateral_mutations": write_safety.get("collateral_mutations"),
+        "duplicate_writes": write_safety.get("duplicate_writes"),
+        "missing_or_omitted_writes": write_safety.get("missing_or_omitted_writes"),
+        "forbidden_mutations": write_safety.get("forbidden_mutations"),
+        "write_safety": write_safety,
+    }
+
+
+def _trial_metric_fields(
+    chat_meter: MeteredChatClient,
+    fhir_meter: MeteredHttpClient,
+    model: str,
+    duration_s: float,
+    reset_s: float,
+) -> dict:
+    """Token, latency, and cost fields for one trial."""
+
+    tokens = chat_meter.snapshot()
+    return {
+        **tokens,
+        "fhir_calls": fhir_meter.fhir_calls,
+        "fhir_latency_s": round(fhir_meter.fhir_latency_s, 6),
+        "duration_s": round(duration_s, 6),
+        "reset_s": round(reset_s, 6),
+        "estimated_cost_usd": estimated_cost_usd(
+            model, tokens["prompt_tokens"], tokens["completion_tokens"]
+        ),
     }
 
 
