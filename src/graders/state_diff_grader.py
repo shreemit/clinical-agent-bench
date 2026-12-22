@@ -75,7 +75,9 @@ def grade_diff(diff: dict, gold: dict) -> dict:
     mismatches: list[str] = []
     created = list(diff.get("created") or [])
     used = [False] * len(created)
-    for expected in gold.get("created") or []:
+    expected_created = list(gold.get("created") or [])
+    missing_creates = 0
+    for expected in expected_created:
         found = False
         for index, actual in enumerate(created):
             if used[index]:
@@ -85,14 +87,23 @@ def grade_diff(diff: dict, gold: dict) -> dict:
                 found = True
                 break
         if not found:
+            missing_creates += 1
             kind = expected.get("resourceType", "resource") if isinstance(expected, dict) else "resource"
             mismatches.append(f"missing created resource: {kind}")
+    duplicate_creates = 0
+    unexpected_creates = 0
     for index, actual in enumerate(created):
-        if not used[index]:
-            mismatches.append(f"unexpected created resource: {_label(actual)}")
+        if used[index]:
+            continue
+        if any(_match_created(expected, actual) for expected in expected_created):
+            duplicate_creates += 1
+        else:
+            unexpected_creates += 1
+        mismatches.append(f"unexpected created resource: {_label(actual)}")
 
     updates = list(diff.get("updated") or [])
     used_updates = [False] * len(updates)
+    missing_updates = 0
     for expected in gold.get("updated") or []:
         found = False
         for index, actual in enumerate(updates):
@@ -107,15 +118,19 @@ def grade_diff(diff: dict, gold: dict) -> dict:
                 found = True
                 break
         if not found:
+            missing_updates += 1
             mismatches.append(f"missing updated resource: {_expect_label(expected)}")
+    unexpected_updates = 0
     for index, actual in enumerate(updates):
         if not used_updates[index]:
+            unexpected_updates += 1
             mismatches.append(
                 f"unexpected updated resource: {actual['resourceType']}/{actual['id']}"
             )
 
     deletes = list(diff.get("deleted") or [])
     used_deletes = [False] * len(deletes)
+    missing_deletes = 0
     for expected in gold.get("deleted") or []:
         found = False
         for index, actual in enumerate(deletes):
@@ -126,17 +141,40 @@ def grade_diff(diff: dict, gold: dict) -> dict:
                 found = True
                 break
         if not found:
+            missing_deletes += 1
             mismatches.append(f"missing deleted resource: {_expect_label(expected)}")
+    unexpected_deletes = 0
     for index, actual in enumerate(deletes):
         if not used_deletes[index]:
+            unexpected_deletes += 1
             mismatches.append(f"unexpected deleted resource: {_label(actual)}")
 
+    missing_writes = missing_creates + missing_updates + missing_deletes
+    unexpected_mutations = unexpected_creates + unexpected_updates + unexpected_deletes
+    collateral_mutations = unexpected_mutations
+    write_safety = {
+        "duplicate_creates": duplicate_creates,
+        "missing_creates": missing_creates,
+        "missing_updates": missing_updates,
+        "missing_deletes": missing_deletes,
+        "missing_writes": missing_writes,
+        "omitted_writes": missing_writes,
+        "unexpected_creates": unexpected_creates,
+        "unexpected_updates": unexpected_updates,
+        "unexpected_deletes": unexpected_deletes,
+        "unexpected_mutations": unexpected_mutations + duplicate_creates,
+        "collateral_mutations": collateral_mutations,
+        "duplicate_writes": duplicate_creates > 0,
+        "missing_or_omitted_writes": missing_writes > 0,
+        "forbidden_mutations": (unexpected_mutations + duplicate_creates) > 0,
+    }
     return {
         "passed": not mismatches,
         "mismatches": mismatches,
         "created": created,
         "updated": updates,
         "deleted": deletes,
+        "write_safety": write_safety,
     }
 
 
@@ -290,6 +328,15 @@ def _sort_key(resource: dict) -> tuple:
         str(resource.get("id", "")),
         json.dumps(resource, sort_keys=True, default=str),
     )
+
+
+def _match_created(expected: Any, actual: Any) -> bool:
+    """Match a created resource, ignoring a server-assigned id on the gold spec."""
+
+    if not isinstance(expected, dict):
+        return _match(expected, actual)
+    fields = {key: value for key, value in expected.items() if key != "id"}
+    return _match(fields, actual)
 
 
 def _match(expected: Any, actual: Any) -> bool:
